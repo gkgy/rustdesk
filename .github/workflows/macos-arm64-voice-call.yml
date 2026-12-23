@@ -87,7 +87,7 @@ jobs:
             ./flutter/ios/Runner/bridge_generated.h
 
   build-macos-arm64:
-    runs-on: macos-26
+    runs-on: macos-15
     needs: [generate-bridge-flutter-3-44]
     steps:
       - name: Checkout source code
