@@ -2157,6 +2157,8 @@ pub struct AudioHandler {
     device_channel: u16,
     #[cfg(not(target_os = "linux"))]
     playback_status: Arc<audio_playback::AudioPlaybackStatus>,
+    #[cfg(not(target_os = "linux"))]
+    output_device_name: Option<String>,
     #[cfg(target_os = "windows")]
     playback_recovery: audio_playback_recovery::PlaybackRecovery,
 }
@@ -2374,14 +2376,38 @@ impl AudioHandler {
         Ok(())
     }
 
+    #[cfg(not(target_os = "linux"))]
+    fn select_output_device(&self) -> ResultType<Device> {
+        match self
+            .output_device_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(target_name) => {
+                let mut devices = AUDIO_HOST
+                    .output_devices()
+                    .map_err(|e| anyhow!("Failed to enumerate output devices: {e}"))?;
+                devices
+                    .find(|d| d.name().ok().as_deref() == Some(target_name))
+                    .with_context(|| {
+                        format!(
+                            "Configured voice-call output device \"{target_name}\" not found; refusing fallback to default output to prevent echo"
+                        )
+                    })
+            }
+            None => AUDIO_HOST
+                .default_output_device()
+                .with_context(|| "Failed to get default output device"),
+        }
+    }
+
     /// Start the audio playback.
     #[cfg(not(target_os = "linux"))]
     fn start_audio(&mut self, format0: AudioFormat) -> ResultType<()> {
-        let device = AUDIO_HOST
-            .default_output_device()
-            .with_context(|| "Failed to get default output device")?;
+        let device = self.select_output_device()?;
         log::info!(
-            "Using default output device: \"{}\"",
+            "Using audio output device: \"{}\"",
             device.name().unwrap_or("".to_owned())
         );
         let config = device.default_output_config().map_err(|e| anyhow!(e))?;
@@ -2458,6 +2484,10 @@ impl AudioHandler {
                 let buffer = vec![0.; f.sample_rate as usize * f.channels as usize];
                 #[cfg(not(target_os = "linux"))]
                 let mut previous = std::mem::take(self);
+                #[cfg(not(target_os = "linux"))]
+                {
+                    self.output_device_name = previous.output_device_name.clone();
+                }
                 #[cfg(target_os = "windows")]
                 self.prepare_playback(&f);
                 self.audio_decoder = Some((d, buffer));
@@ -2493,7 +2523,13 @@ impl AudioHandler {
                     "Failed to replace audio playback stream; keeping the existing compatible stream: {error:#}"
                 );
             } else {
+                #[cfg(not(target_os = "linux"))]
+                let output_device_name = self.output_device_name.take();
                 *self = Self::default();
+                #[cfg(not(target_os = "linux"))]
+                {
+                    self.output_device_name = output_device_name;
+                }
                 log::error!("Failed to start audio playback: {error:#}");
             }
         }
@@ -2636,6 +2672,72 @@ mod audio_format_tests {
         assert!(handler.audio_decoder.is_none());
         assert_eq!(handler.channels, 0);
         assert_eq!(handler.sample_rate, (0, 0));
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn failed_audio_start_preserves_output_device_name() {
+        use super::{anyhow, AudioDecoder, AudioHandler, Stereo};
+
+        const SAMPLE_RATE: u32 = 48_000;
+        const CHANNELS: u16 = 2;
+        let decoder = AudioDecoder::new(SAMPLE_RATE, Stereo).unwrap();
+        let mut handler = AudioHandler {
+            audio_decoder: Some((decoder, Vec::new())),
+            sample_rate: (SAMPLE_RATE, SAMPLE_RATE),
+            channels: CHANNELS,
+            output_device_name: Some("BlackHole 2ch".to_owned()),
+            ..Default::default()
+        };
+
+        handler.handle_audio_start_result(Err(anyhow!("Injected playback startup failure")), false);
+
+        assert!(handler.audio_decoder.is_none());
+        assert_eq!(handler.output_device_name.as_deref(), Some("BlackHole 2ch"));
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn handle_format_with_start_preserves_output_device_name_across_take() {
+        use super::{anyhow, AudioFormat, AudioHandler};
+
+        let mut handler = AudioHandler {
+            output_device_name: Some("BlackHole 2ch".to_owned()),
+            ..Default::default()
+        };
+        let format = AudioFormat {
+            sample_rate: 48_000,
+            channels: 2,
+            ..Default::default()
+        };
+
+        let mut seen_in_start = None;
+        handler.handle_format_with_start(format.clone(), |candidate, _| {
+            seen_in_start = candidate.output_device_name.clone();
+            Ok(())
+        });
+        assert_eq!(seen_in_start.as_deref(), Some("BlackHole 2ch"));
+        assert_eq!(handler.output_device_name.as_deref(), Some("BlackHole 2ch"));
+
+        handler.handle_format_with_start(format, |_, _| Err(anyhow!("Injected failure")));
+        assert_eq!(handler.output_device_name.as_deref(), Some("BlackHole 2ch"));
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn missing_named_output_device_refuses_default_fallback() {
+        use super::AudioHandler;
+
+        let handler = AudioHandler {
+            output_device_name: Some("__rustdesk_nonexistent_output_device__".to_owned()),
+            ..Default::default()
+        };
+        let err = handler
+            .select_output_device()
+            .err()
+            .expect("missing named output device must not fall back to default");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("not found") || msg.contains("enumerate output devices"));
     }
 }
 
@@ -4148,9 +4250,20 @@ pub fn start_video_thread<F, T>(
 /// Start an audio thread
 /// Return a audio [`MediaSender`]
 pub fn start_audio_thread() -> MediaSender {
+    start_audio_thread_with_output_device(None)
+}
+
+/// Start an audio thread bound to an optional named output device.
+pub fn start_audio_thread_with_output_device(
+    #[cfg_attr(target_os = "linux", allow(unused_variables))] output_device: Option<String>,
+) -> MediaSender {
     let (audio_sender, audio_receiver) = mpsc::channel::<MediaData>();
     std::thread::spawn(move || {
         let mut audio_handler = AudioHandler::default();
+        #[cfg(not(target_os = "linux"))]
+        {
+            audio_handler.output_device_name = output_device;
+        }
         loop {
             #[cfg(target_os = "windows")]
             let received = audio_handler.receive_audio(&audio_receiver);

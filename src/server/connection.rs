@@ -18,7 +18,8 @@ use crate::platform::WallPaperRemover;
 use crate::portable_service::client as portable_client;
 use crate::{
     client::{
-        new_voice_call_request, new_voice_call_response, start_audio_thread, MediaData, MediaSender,
+        new_voice_call_request, new_voice_call_response, start_audio_thread_with_output_device,
+        MediaData, MediaSender,
     },
     display_service, ipc, privacy_mode, video_service, VERSION,
 };
@@ -4142,7 +4143,9 @@ impl Connection<'_> {
                         if !self.disable_audio {
                             // Drop the audio sender previously.
                             drop(std::mem::replace(&mut self.audio_sender, None));
-                            self.audio_sender = Some(start_audio_thread());
+                            self.audio_sender = Some(start_audio_thread_with_output_device(
+                                Self::voice_call_output_device(),
+                            ));
                             self.audio_sender
                                 .as_ref()
                                 .map(|a| allow_err!(a.send(MediaData::AudioFormat(format))));
@@ -4256,8 +4259,16 @@ impl Connection<'_> {
                             NonZeroI64::new(request.req_timestamp)
                                 .unwrap_or(NonZeroI64::new(get_time()).unwrap()),
                         );
-                        // Notify the connection manager.
-                        self.send_to_cm(Data::VoiceCallIncoming);
+                        if self.should_auto_accept_voice_call() {
+                            log::info!(
+                                "#{} Auto-accepting voice call for authorized remote session",
+                                self.inner.id()
+                            );
+                            self.handle_voice_call(true).await;
+                        } else {
+                            // Notify the connection manager.
+                            self.send_to_cm(Data::VoiceCallIncoming);
+                        }
                     } else {
                         self.close_voice_call().await;
                     }
@@ -5049,14 +5060,62 @@ impl Connection<'_> {
         }
     }
 
+    fn parse_voice_call_output_device(option: &str) -> Option<String> {
+        let trimmed = option.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    }
+
+    fn voice_call_output_device() -> Option<String> {
+        let option = Config::get_option(keys::OPTION_VOICE_CALL_OUTPUT);
+        Self::parse_voice_call_output_device(&option)
+    }
+
+    fn should_keep_audio_input_during_voice_call(
+        keep_option: &str,
+        output_device: Option<&str>,
+    ) -> bool {
+        keep_option.trim() == "Y" || output_device.is_some()
+    }
+
+    fn keep_audio_input_during_voice_call() -> bool {
+        let keep_option = Config::get_option(keys::OPTION_VOICE_CALL_KEEP_AUDIO_INPUT);
+        let output_device = Self::voice_call_output_device();
+        Self::should_keep_audio_input_during_voice_call(&keep_option, output_device.as_deref())
+    }
+
+    fn can_auto_accept_voice_call(
+        authorized: bool,
+        is_remote: bool,
+        audio_enabled: bool,
+        auto_accept_option: &str,
+    ) -> bool {
+        authorized && is_remote && audio_enabled && auto_accept_option.trim() == "Y"
+    }
+
+    fn should_auto_accept_voice_call(&self) -> bool {
+        let option = Config::get_option(keys::OPTION_AUTO_ACCEPT_VOICE_CALL);
+        Self::can_auto_accept_voice_call(
+            self.authorized,
+            self.is_remote(),
+            self.audio_enabled(),
+            &option,
+        )
+    }
+
     pub async fn handle_voice_call(&mut self, accepted: bool) {
         if let Some(ts) = self.voice_call_request_timestamp.take() {
             let msg = new_voice_call_response(ts.get(), accepted);
             if accepted {
-                crate::audio_service::set_voice_call_input_device(
-                    crate::get_default_sound_input(),
-                    false,
-                );
+                if !Self::keep_audio_input_during_voice_call() {
+                    crate::audio_service::set_voice_call_input_device(
+                        crate::get_default_sound_input(),
+                        false,
+                    );
+                }
                 self.send_to_cm(Data::StartVoiceCall);
             } else {
                 self.send_to_cm(Data::CloseVoiceCall("".to_owned()));
@@ -5078,7 +5137,10 @@ impl Connection<'_> {
     }
 
     pub async fn close_voice_call(&mut self) {
-        crate::audio_service::set_voice_call_input_device(None, true);
+        self.audio_sender = None;
+        if !Self::keep_audio_input_during_voice_call() {
+            crate::audio_service::set_voice_call_input_device(None, true);
+        }
         // Notify the connection manager that the voice call has been closed.
         self.send_to_cm(Data::CloseVoiceCall("".to_owned()));
         self.voice_calling = false;
@@ -5557,7 +5619,10 @@ impl Connection<'_> {
         //
         // We can add a (Vec<conn_id>, input device) to avoid this.
         // But it's not necessary now and we have to consider two audio services(client, server).
-        crate::audio_service::set_voice_call_input_device(None, true);
+        self.audio_sender = None;
+        if !Self::keep_audio_input_during_voice_call() {
+            crate::audio_service::set_voice_call_input_device(None, true);
+        }
         log::info!("#{} Connection closed: {}", self.inner.id(), reason);
         if lock
             && self.lock_after_session_end
@@ -8260,5 +8325,50 @@ mod test {
         // is all three fields, and either of those is someone else's screen to lock.
         assert!(!replaced_by(&conn(3, remote, key(8, "peer")), 2, &mine));
         assert!(!replaced_by(&conn(3, remote, key(7, "other")), 2, &mine));
+    }
+
+    #[test]
+    fn voice_call_auto_accept_requires_authorized_remote_audio_and_option() {
+        assert!(Connection::can_auto_accept_voice_call(true, true, true, "Y"));
+        assert!(Connection::can_auto_accept_voice_call(
+            true, true, true, " Y "
+        ));
+        assert!(!Connection::can_auto_accept_voice_call(
+            false, true, true, "Y"
+        ));
+        assert!(!Connection::can_auto_accept_voice_call(
+            true, false, true, "Y"
+        ));
+        assert!(!Connection::can_auto_accept_voice_call(
+            true, true, false, "Y"
+        ));
+        assert!(!Connection::can_auto_accept_voice_call(true, true, true, ""));
+        assert!(!Connection::can_auto_accept_voice_call(
+            true, true, true, "N"
+        ));
+    }
+
+    #[test]
+    fn voice_call_output_and_keep_audio_input_option_parsing() {
+        assert_eq!(Connection::parse_voice_call_output_device(""), None);
+        assert_eq!(Connection::parse_voice_call_output_device("   "), None);
+        assert_eq!(
+            Connection::parse_voice_call_output_device(" BlackHole 2ch "),
+            Some("BlackHole 2ch".to_owned())
+        );
+
+        assert!(!Connection::should_keep_audio_input_during_voice_call(
+            "", None
+        ));
+        assert!(!Connection::should_keep_audio_input_during_voice_call(
+            "N", None
+        ));
+        assert!(Connection::should_keep_audio_input_during_voice_call(
+            "Y", None
+        ));
+        assert!(Connection::should_keep_audio_input_during_voice_call(
+            "",
+            Some("BlackHole 2ch")
+        ));
     }
 }
